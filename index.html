@@ -1,0 +1,122 @@
+<!doctype html><html lang="ru"><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Вычислительный кластер · МАС</title>
+<style>body{font:16px/1.5 system-ui;color:#192f45;background:#f5f7fa;max-width:1000px;margin:4vh auto;padding:0 20px}form,section{background:white;border:1px solid #c9d6dd;border-radius:10px;padding:18px;margin:12px 0}form{display:flex;flex-wrap:wrap;gap:14px;align-items:end}label{display:grid;gap:3px}input,select,button{font:inherit;padding:5px}button{background:#164f62;color:white;border:0;border-radius:4px;padding:8px 15px}pre{overflow:auto;max-height:48vh;font-size:13px}#summary{font-weight:600}</style>
+<h1>Вычислительный кластер</h1><p>Четыре исполнителя обрабатывают 48 задач и делят один порт записи. Выберите условия прогона и посмотрите обмен сообщениями в выбранном такте.</p>
+<form id="settings"><label>Распределение<select name="allocation"><option value="auction">Аукцион</option><option value="round">По кругу</option></select></label><label>Арбитраж<select name="arbitration"><option value="age">По времени ожидания</option><option value="fixed">По номеру агента</option></select></label><label>Сценарий<select name="fault"><option value="none">Штатный</option><option value="stall">Отказ исполнителя</option><option value="falseDone">Ложное завершение</option><option value="burst">Недоступность порта</option></select></label><label>Защита<select name="guarded"><option value="on">Включена</option><option value="off">Выключена</option></select></label><label>Seed<input name="seed" type="number" value="1" min="0" max="4294967295" required></label><button>Запустить</button></form>
+<section><div id="summary"></div><label>Такт <input id="step" type="range" min="0" value="0"></label><output id="tick"></output><pre id="log"></pre></section>
+<script>
+'use strict';
+const defaults = { seed: 1, allocation: 'auction', arbitration: 'age', fault: 'none', guarded: true };
+const choices = { allocation: ['round','auction'], arbitration: ['fixed','age'], fault: ['none','stall','falseDone','burst'] };
+function simulate(options = {}) {
+  const cfg = { ...defaults, ...options };
+  for (const [k,v] of Object.entries(choices)) if (!v.includes(cfg[k])) throw Error('Invalid '+k);
+  if (!Number.isSafeInteger(cfg.seed) || cfg.seed < 0 || cfg.seed > 4294967295) throw Error('Invalid seed');
+  let state = cfg.seed;
+  function random(n) {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return Math.floor(state / 4294967296 * n);
+  }
+  const workers = [4,3,2,1].map((speed,id)=>({id,speed,queue:[],current:null,offline:false,wins:0}));
+  const jobs = Array.from({length:48},(_,id)=>({id,release:Math.floor(id/8)*3,work:2+random(7),
+    io:2+random(3),owner:null,remaining:0,waiting:null,committed:false,done:false}));
+  let tick=0, turn=0, messages=0, allocationMessages=0, conflicts=0, maxWait=0, peakIO=0, lastCommit=0;
+  let outageSeen=false;
+  const trace=[], waits=[], workerWaits=workers.map(()=>[]);
+  function event(type,fields={}) { trace.push({tick,type,...fields}); }
+  function send(from,to,type,job,value) {
+    messages++; event(type,{from,to,job:job.id,...(value===undefined?{}:{value})});
+  }
+  function duration(job,w) {return Math.ceil(job.work/w.speed);}
+  function bid(w,job) {
+    const active=w.current;
+    const backlog=active?(active.remaining+active.io):0;
+    return backlog+w.queue.reduce((s,j)=>s+duration(j,w)+j.io,0)+duration(job,w)+job.io;
+  }
+  function assign(job) {
+    const before=messages, pool=workers.filter(w=>!w.offline);
+    let winner;
+    if(cfg.allocation==='round') {
+      while(workers[turn].offline) turn=(turn+1)%workers.length;
+      winner=workers[turn]; turn=(turn+1)%workers.length;
+    } else {
+      let best=Infinity;
+      for(const w of pool) {
+        send('D',w.id,'CFP',job);
+        const estimate=bid(w,job);
+        send(w.id,'D','BID',job,estimate);
+        if(estimate<best){best=estimate; winner=w;}
+      }
+    }
+    send('D',winner.id,'ASSIGN',job);
+    job.owner=winner.id; job.remaining=duration(job,winner); job.waiting=null;
+    winner.queue.push(job); allocationMessages+=messages-before;
+  }
+  function report(w,j) {
+    send(w.id,'D','DONE',j);
+    if(cfg.guarded && (!j.committed||j.owner!==w.id)) {event('REJECT_DONE',{job:j.id});return;}
+    j.done=true;
+  }
+  for(tick=0;tick<600;tick++) {
+    if(cfg.fault==='stall' && tick===4) {workers[0].offline=true;event('WORKER_LOST',{worker:0});}
+    if(cfg.guarded && cfg.fault==='stall' && tick===7) {
+      const w=workers[0], pending=[...(w.current?[w.current]:[]),...w.queue];
+      w.current=null; w.queue=[];
+      for(const j of pending){event('LEASE_EXPIRED',{job:j.id});assign(j);}
+    }
+    for(const j of jobs) if(j.release===tick) assign(j);
+    const requests=[];
+    for(const w of workers) {
+      if(w.offline)continue;
+      if(!w.current)w.current=w.queue.shift()||null;
+      const j=w.current;
+      if(!j)continue;
+      if(cfg.fault==='falseDone' && w.id===0 && j.remaining>0) {
+        report(w,j);
+        if(j.done){w.current=null;continue;}
+      }
+      if(j.remaining>0){j.remaining--;event('CPU',{worker:w.id,job:j.id});continue;}
+      if(j.waiting===null)j.waiting=tick;
+      send(w.id,'R','REQUEST',j);
+      requests.push(w);
+    }
+    if(requests.length>1)conflicts++;
+    const blocked=cfg.fault==='burst' && tick>=10 && tick<35;
+    if(blocked&&!outageSeen){outageSeen=true;event('PORT_UNAVAILABLE');}
+    if(blocked&&tick===34)event('PORT_RETURNS_NEXT_TICK');
+    if(requests.length && !blocked) {
+      if(cfg.arbitration==='age')requests.sort((a,b)=>a.current.waiting-b.current.waiting||a.id-b.id);
+      const w=requests[0], j=w.current;
+      send('R',w.id,'GRANT',j);
+      const waited=tick-j.waiting;
+      waits.push(waited); workerWaits[w.id].push(waited); maxWait=Math.max(maxWait,waited);
+      j.waiting=null;w.wins++;
+      peakIO=Math.max(peakIO,1);
+      if(--j.io===0) {
+        j.committed=true;lastCommit=tick+1;event('COMMIT',{worker:w.id,job:j.id});
+        report(w,j);w.current=null;
+      }
+    } else if(blocked && !cfg.guarded) {
+      // Unprotected clients discard their pending writes after a failed port request.
+      for(const w of requests){event('WRITE_DROPPED',{worker:w.id,job:w.current.id});w.current=null;}
+    }
+    if(jobs.every(j=>j.done))break;
+  }
+  const committed=jobs.filter(j=>j.committed).length, falseDone=jobs.filter(j=>j.done&&!j.committed).length;
+  return {cfg,trace,metrics:{committed,falseDone,missing:jobs.length-committed,
+    makespan:committed===jobs.length?lastCommit:null,messages,allocationMessages,conflicts,maxWait,
+    waitGap:(()=>{const means=workerWaits.filter(a=>a.length).map(a=>a.reduce((s,n)=>s+n,0)/a.length);return means.length?Math.max(...means)-Math.min(...means):0;})(),
+    meanWait:waits.reduce((a,b)=>a+b,0)/(waits.length||1),peakIO,
+    p95Wait:waits.length?[...waits].sort((a,b)=>a-b)[Math.ceil(.95*waits.length)-1]:0,
+    complete:committed===jobs.length && !falseDone}};
+}
+if(typeof module!=='undefined')module.exports={simulate,defaults};
+
+
+</script><script>
+const form=document.querySelector('form'), slider=document.querySelector('#step');let run;
+function frame(){const t=Number(slider.value);document.querySelector('#tick').textContent=t;document.querySelector('#log').textContent=run.trace.filter(e=>e.tick===t).map(e=>[e.type,e.from!==undefined?e.from+' → '+e.to:'',e.worker!==undefined?'узел '+e.worker:'',e.job!==undefined?'задача '+e.job:'',e.value!==undefined?'оценка '+e.value:''].filter(Boolean).join('  ')).join('\n')||'Событий нет';}
+function start(){const c=Object.fromEntries(new FormData(form));c.seed=Number(c.seed);c.guarded=c.guarded==='on';run=simulate(c);const m=run.metrics;document.querySelector('#summary').textContent='Записано '+m.committed+'/48 · ложных завершений '+m.falseDone+' · время партии '+(m.makespan??'не завершена')+' · сообщений '+m.messages+' · максимум ожидания '+m.maxWait;slider.max=m.complete?m.makespan-1:run.trace.at(-1).tick;slider.value=0;frame();}
+form.onsubmit=e=>{e.preventDefault();start()};slider.oninput=frame;start();
+</script></html>
+
+
